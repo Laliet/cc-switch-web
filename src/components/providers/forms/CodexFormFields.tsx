@@ -98,7 +98,7 @@ export function CodexFormFields({
       ) : null}
 
       {/* Codex Base URL 输入框 */}
-      {shouldShowSpeedTest && (
+      {category !== "official" && (
         <EndpointField
           id="codexBaseUrl"
           label={t("codexConfig.apiUrlLabel")}
@@ -106,6 +106,7 @@ export function CodexFormFields({
           onChange={onBaseUrlChange}
           placeholder={t("providerForm.codexApiEndpointPlaceholder")}
           hint={t("providerForm.codexApiHint")}
+          showManageButton={shouldShowSpeedTest}
           onManageClick={() => onEndpointModalToggle(true)}
         />
       )}

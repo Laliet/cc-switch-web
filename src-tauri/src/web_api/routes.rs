@@ -34,6 +34,14 @@ pub fn create_router(state: SharedState) -> Router {
         .nest("/config", config_routes())
         .route("/model-fetch", post(model_fetch::fetch_models_for_config))
         .route(
+            "/model-fetch/codex-cache",
+            post(model_fetch::codex_catalog_cache),
+        )
+        .route(
+            "/model-fetch/codex-catalog/:id",
+            get(model_fetch::get_saved_codex_catalog),
+        )
+        .route(
             "/model-fetch/codex-oauth",
             get(model_fetch::get_codex_oauth_models),
         )

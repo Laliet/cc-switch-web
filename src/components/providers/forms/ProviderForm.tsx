@@ -17,7 +17,12 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { providerSchema, type ProviderFormData } from "@/lib/schemas/provider";
-import { authApi, type AppId, type ManagedAuthAccount } from "@/lib/api";
+import {
+  authApi,
+  vscodeApi,
+  type AppId,
+  type ManagedAuthAccount,
+} from "@/lib/api";
 import { useCapabilitiesQuery } from "@/lib/query";
 import {
   fetchCodexOauthModels,
@@ -93,10 +98,51 @@ import {
   useGeminiCommonConfig,
 } from "./hooks";
 import { useOmoDraftState } from "./hooks/useOmoDraftState";
+import {
+  CodexModelCatalog,
+  validateModelCatalogDraft,
+  type CodexCatalog,
+} from "./CodexModelCatalog";
+import { parse as parseToml } from "smol-toml";
+import { useCodexModelDirectory } from "./hooks/useCodexModelDirectory";
 import { useOmoModelSource } from "./hooks/useOmoModelSource";
 import { useOpencodeConfigState } from "./hooks/useOpencodeConfigState";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+
+function readCodexCatalogConfig(config: unknown) {
+  try {
+    const parsed = parseToml(typeof config === "string" ? config : "");
+    const providerName = parsed.model_provider;
+    const providers = parsed.model_providers;
+    const provider =
+      typeof providerName === "string" &&
+      providers &&
+      typeof providers === "object" &&
+      !Array.isArray(providers)
+        ? (providers as Record<string, unknown>)[providerName]
+        : undefined;
+    const settings = provider as Record<string, unknown> | undefined;
+    const text = (value: unknown) =>
+      typeof value === "string" && value.trim() ? value.trim() : undefined;
+    const pointer = text(parsed.model_catalog_json);
+    return {
+      endpoint: text(settings?.base_url),
+      token: text(settings?.experimental_bearer_token),
+      modelsUrl: text(settings?.model_catalog_url),
+      catalogPointer: pointer,
+      managedCatalog:
+        pointer?.split(/[\\/]/).pop() === "cc-switch-web-model-catalog.json",
+      overrides: [
+        "model_context_window",
+        "model_auto_compact_token_limit",
+        "model_reasoning_effort",
+      ].filter((key) => parsed[key] !== undefined),
+    };
+  } catch {
+    return {};
+  }
+}
 
 const CLAUDE_DEFAULT_CONFIG = JSON.stringify({ env: {} }, null, 2);
 const CLAUDE_DESKTOP_DEFAULT_CONFIG = JSON.stringify(
@@ -438,6 +484,7 @@ interface ProviderFormProps {
     meta?: ProviderMeta;
   };
   showButtons?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export function ProviderForm({
@@ -448,6 +495,7 @@ export function ProviderForm({
   onCancel,
   initialData,
   showButtons = true,
+  onDirtyChange,
 }: ProviderFormProps) {
   const { t } = useTranslation();
   const { data: capabilities } = useCapabilitiesQuery();
@@ -456,6 +504,14 @@ export function ProviderForm({
   const [openclawProviderKey, setOpenclawProviderKey] = useState(
     providerId ?? "",
   );
+  const [codexCatalog, setCodexCatalog] = useState<CodexCatalog | undefined>(
+    initialData?.settingsConfig?.modelCatalog as CodexCatalog | undefined,
+  );
+  useEffect(() => {
+    setCodexCatalog(
+      initialData?.settingsConfig?.modelCatalog as CodexCatalog | undefined,
+    );
+  }, [initialData?.settingsConfig]);
   const supportsPresets =
     appId === "claude" ||
     appId === "claude-desktop" ||
@@ -959,6 +1015,88 @@ export function ProviderForm({
   const shouldShowCodexModelField =
     category !== "official" || managedProviderType === "codex_oauth";
 
+  const codexCatalogConfig = useMemo(
+    () => readCodexCatalogConfig(codexConfig),
+    [codexConfig],
+  );
+  const [liveCodexConfig, setLiveCodexConfig] = useState<
+    ReturnType<typeof readCodexCatalogConfig>
+  >({});
+  useEffect(() => {
+    if (
+      appId !== "codex" ||
+      !isEditMode ||
+      category === "official" ||
+      usesManagedAuth
+    )
+      return;
+    let cancelled = false;
+    void vscodeApi
+      .getLiveProviderSettings("codex")
+      .then((live) => {
+        if (!cancelled)
+          setLiveCodexConfig(
+            readCodexCatalogConfig((live as { config?: string })?.config),
+          );
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [appId, category, isEditMode, usesManagedAuth, providerId]);
+  const savedCodexSettings = initialData?.settingsConfig;
+  const savedCatalogConfig = useMemo(
+    () => readCodexCatalogConfig(savedCodexSettings?.config),
+    [savedCodexSettings?.config],
+  );
+  const savedCatalogProviderId =
+    codexCatalogConfig.catalogPointer &&
+    !codexCatalogConfig.managedCatalog &&
+    codexCatalogConfig.catalogPointer === savedCatalogConfig.catalogPointer
+      ? providerId
+      : undefined;
+  const codexFetchEndpoint = codexCatalogConfig.endpoint ?? codexBaseUrl;
+  const codexFetchKey = codexCatalogConfig.token ?? codexApiKey;
+  const customCodexCatalog =
+    appId === "codex" && category !== "official" && !usesManagedAuth;
+  const codexDirectory = useCodexModelDirectory(
+    providerId,
+    codexFetchEndpoint.trim(),
+    codexFetchKey.trim(),
+    codexCatalogConfig.modelsUrl,
+    savedCatalogProviderId,
+    customCodexCatalog,
+  );
+  const baselineCodexConfig =
+    typeof savedCodexSettings?.config === "string"
+      ? savedCodexSettings.config
+      : "";
+  const [draftName, draftNotes, draftWebsite] = form.watch([
+    "name",
+    "notes",
+    "websiteUrl",
+  ]);
+  const dirty = Boolean(
+    onDirtyChange &&
+      appId === "codex" &&
+      (draftName !== defaultValues.name ||
+        draftNotes !== defaultValues.notes ||
+        draftWebsite !== defaultValues.websiteUrl ||
+        (codexAuth &&
+          codexAuth !==
+            JSON.stringify(savedCodexSettings?.auth ?? {}, null, 2)) ||
+        codexConfig !== baselineCodexConfig ||
+        JSON.stringify(codexCatalog) !==
+          JSON.stringify(savedCodexSettings?.modelCatalog) ||
+        authMode !== authModeFromMeta(initialData?.meta, savedCodexSettings) ||
+        authAccountId !==
+          (initialData?.meta?.authBinding?.accountId ??
+            initialData?.meta?.githubAccountId ??
+            "default") ||
+        codexPromptCacheKey !== (initialData?.meta?.promptCacheKey ?? "") ||
+        codexFastMode !== (initialData?.meta?.codexFastMode ?? false)),
+  );
+  useEffect(() => onDirtyChange?.(dirty), [dirty, onDirtyChange]);
   useEffect(() => {
     setCodexFetchedModels([]);
   }, [appId, managedProviderType, authMode, authAccountId]);
@@ -1100,6 +1238,23 @@ export function ProviderForm({
   };
 
   const handleSubmit = async (values: ProviderFormData) => {
+    const invalidCatalog =
+      appId === "codex" ? validateModelCatalogDraft(codexCatalog) : undefined;
+    if (invalidCatalog) {
+      toast.error(t(`codexCatalog.${invalidCatalog}`));
+      return;
+    }
+    if (appId === "codex" && codexCatalog?.models.length) {
+      const ids = codexCatalog.models.map((row) => row.model.trim());
+      if (ids.some((id) => !id) || new Set(ids).size !== ids.length) {
+        toast.error(t("codexCatalog.invalid"));
+        return;
+      }
+      if (codexModelName.trim() && !ids.includes(codexModelName.trim())) {
+        toast.error(t("codexCatalog.defaultMissing"));
+        return;
+      }
+    }
     const issues: string[] = [];
 
     // 空模板变量不会破坏配置结构，但切换后可能无法使用。
@@ -1205,8 +1360,10 @@ export function ProviderForm({
       try {
         const authJson = JSON.parse(codexAuth);
         const configObj = {
+          ...initialData?.settingsConfig,
           auth: authJson,
           config: codexConfig ?? "",
+          ...(codexCatalog ? { modelCatalog: codexCatalog } : {}),
         };
         settingsConfig = JSON.stringify(configObj);
       } catch (err) {
@@ -1476,6 +1633,7 @@ export function ProviderForm({
   });
 
   const handlePresetChange = (value: string) => {
+    setCodexCatalog(undefined);
     setSelectedPresetId(value);
     if (value === "custom") {
       setActivePreset(null);
@@ -2133,45 +2291,72 @@ export function ProviderForm({
 
         {/* Codex 专属字段 */}
         {appId === "codex" && (
-          <CodexFormFields
-            providerId={providerId}
-            shouldShowApiKey={!usesManagedAuth}
-            codexApiKey={codexApiKey}
-            onApiKeyChange={handleCodexApiKeyChange}
-            category={category}
-            shouldShowApiKeyLink={shouldShowCodexApiKeyLink}
-            websiteUrl={codexWebsiteUrl}
-            isPartner={isCodexPartner}
-            partnerPromotionKey={codexPartnerPromotionKey}
-            shouldShowSpeedTest={shouldShowSpeedTest}
-            codexBaseUrl={codexBaseUrl}
-            onBaseUrlChange={handleCodexBaseUrlChange}
-            isEndpointModalOpen={isCodexEndpointModalOpen}
-            onEndpointModalToggle={setIsCodexEndpointModalOpen}
-            onCustomEndpointsChange={
-              isEditMode ? undefined : setDraftCustomEndpoints
-            }
-            shouldShowModelField={shouldShowCodexModelField}
-            modelName={codexModelName}
-            onModelNameChange={handleCodexModelNameChange}
-            fetchedModels={codexFetchedModels}
-            isFetchingModels={isFetchingCodexModels}
-            onFetchModels={
-              managedProviderType === "codex_oauth"
-                ? handleFetchCodexManagedModels
-                : undefined
-            }
-            canFetchModels={canFetchCodexManagedModels}
-            fetchModelsHint={
-              canFetchCodexManagedModels
-                ? undefined
-                : t("providerForm.fetchModelsManagedOnly", {
-                    defaultValue:
-                      "只有 Codex OAuth 托管账号支持拉取 live models。",
-                  })
-            }
-            speedTestEndpoints={speedTestEndpoints}
-          />
+          <>
+            <CodexFormFields
+              providerId={providerId}
+              shouldShowApiKey={!usesManagedAuth}
+              codexApiKey={codexApiKey}
+              onApiKeyChange={handleCodexApiKeyChange}
+              category={category}
+              shouldShowApiKeyLink={shouldShowCodexApiKeyLink}
+              websiteUrl={codexWebsiteUrl}
+              isPartner={isCodexPartner}
+              partnerPromotionKey={codexPartnerPromotionKey}
+              shouldShowSpeedTest={shouldShowSpeedTest}
+              codexBaseUrl={codexBaseUrl}
+              onBaseUrlChange={handleCodexBaseUrlChange}
+              isEndpointModalOpen={isCodexEndpointModalOpen}
+              onEndpointModalToggle={setIsCodexEndpointModalOpen}
+              onCustomEndpointsChange={
+                isEditMode ? undefined : setDraftCustomEndpoints
+              }
+              shouldShowModelField={
+                shouldShowCodexModelField &&
+                (!customCodexCatalog || !codexCatalog?.models.length)
+              }
+              modelName={codexModelName}
+              onModelNameChange={handleCodexModelNameChange}
+              fetchedModels={
+                usesManagedAuth
+                  ? codexFetchedModels
+                  : (codexDirectory.entry?.models ?? [])
+              }
+              isFetchingModels={
+                usesManagedAuth ? isFetchingCodexModels : codexDirectory.loading
+              }
+              onFetchModels={
+                usesManagedAuth ? handleFetchCodexManagedModels : undefined
+              }
+              canFetchModels={
+                usesManagedAuth
+                  ? canFetchCodexManagedModels
+                  : codexDirectory.canFetch
+              }
+              speedTestEndpoints={speedTestEndpoints}
+            />
+            {customCodexCatalog && (
+              <CodexModelCatalog
+                value={codexCatalog}
+                onChange={setCodexCatalog}
+                directory={codexDirectory}
+                defaultModel={codexModelName}
+                onDefaultModelChange={handleCodexModelNameChange}
+                catalogPointer={
+                  (!codexCatalogConfig.managedCatalog &&
+                    codexCatalogConfig.catalogPointer) ||
+                  (!liveCodexConfig.managedCatalog &&
+                    liveCodexConfig.catalogPointer) ||
+                  undefined
+                }
+                externalOverrides={[
+                  ...new Set([
+                    ...(liveCodexConfig.overrides ?? []),
+                    ...(codexCatalogConfig.overrides ?? []),
+                  ]),
+                ]}
+              />
+            )}
+          </>
         )}
 
         {/* Gemini 专属字段 */}
@@ -2256,19 +2441,29 @@ export function ProviderForm({
         {/* 配置编辑器：Codex、Claude、Gemini 分别使用不同的编辑器 */}
         {appId === "codex" ? (
           <>
-            <CodexConfigEditor
-              authValue={codexAuth}
-              configValue={codexConfig}
-              onAuthChange={setCodexAuth}
-              onConfigChange={handleCodexConfigChange}
-              useCommonConfig={useCodexCommonConfigFlag}
-              onCommonConfigToggle={handleCodexCommonConfigToggle}
-              commonConfigSnippet={codexCommonConfigSnippet}
-              onCommonConfigSnippetChange={handleCodexCommonConfigSnippetChange}
-              commonConfigError={codexCommonConfigError}
-              authError={codexAuthError}
-              configError={codexConfigError}
-            />
+            <section className="rounded-md border p-3">
+              <h3 className="text-sm font-medium">
+                {t("codexCatalog.advanced")}
+              </h3>
+              <p className="my-3 text-xs text-muted-foreground">
+                {t("codexCatalog.providerFieldsOnly")}
+              </p>
+              <CodexConfigEditor
+                authValue={codexAuth}
+                configValue={codexConfig}
+                onAuthChange={setCodexAuth}
+                onConfigChange={handleCodexConfigChange}
+                useCommonConfig={useCodexCommonConfigFlag}
+                onCommonConfigToggle={handleCodexCommonConfigToggle}
+                commonConfigSnippet={codexCommonConfigSnippet}
+                onCommonConfigSnippetChange={
+                  handleCodexCommonConfigSnippetChange
+                }
+                commonConfigError={codexCommonConfigError}
+                authError={codexAuthError}
+                configError={codexConfigError}
+              />
+            </section>
             {/* 配置验证错误显示 */}
             <FormField
               control={form.control}

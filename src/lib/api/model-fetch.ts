@@ -5,6 +5,14 @@ import { toast } from "sonner";
 export interface FetchedModel {
   id: string;
   ownedBy: string | null;
+  codex?: {
+    displayName: string | null;
+    contextWindow: number | null;
+    reasoningLevels: string[];
+    defaultReasoningLevel: string | null;
+    fast: boolean;
+    lite: boolean;
+  };
 }
 
 /**
@@ -19,6 +27,7 @@ export async function fetchModelsForConfig(
   npm?: string,
   isFullUrl?: boolean,
   modelsUrl?: string,
+  codex?: boolean,
 ): Promise<FetchedModel[]> {
   return invoke("fetch_models_for_config", {
     baseUrl,
@@ -26,7 +35,35 @@ export async function fetchModelsForConfig(
     npm,
     isFullUrl,
     modelsUrl,
+    codex,
   });
+}
+
+export interface CodexCatalogCacheEntry {
+  models: FetchedModel[];
+  fetchedAt: number;
+}
+
+export function requestCodexCatalogCache(
+  providerId: string,
+  baseUrl: string,
+  apiKey: string,
+  modelsUrl: string | undefined,
+  refresh: boolean,
+): Promise<CodexCatalogCacheEntry | null> {
+  return invoke("codex_catalog_cache", {
+    providerId,
+    baseUrl,
+    apiKey,
+    modelsUrl,
+    refresh,
+  });
+}
+
+export function getSavedCodexCatalog(
+  providerId: string,
+): Promise<FetchedModel[]> {
+  return invoke("get_saved_codex_catalog", { providerId });
 }
 
 /**
@@ -84,11 +121,7 @@ export function showFetchModelsError(
     toast.error(t("providerForm.fetchModelsAuthFailed"));
     return;
   }
-  // 所有候选端点均返回 404/405：供应商可能未开放 /models 接口，或 Base URL 有误
-  if (msg.includes("All candidates failed")) {
-    toast.error(t("providerForm.fetchModelsEndpointNotFound"));
-    return;
-  }
+  // Candidate exhaustion also occurs for timeouts/network failures; inspect its cause.
   if (msg.includes("HTTP 404") || msg.includes("HTTP 405")) {
     toast.error(t("providerForm.fetchModelsEndpointNotFound"));
     return;

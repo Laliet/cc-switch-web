@@ -7,6 +7,7 @@ mod claude_desktop_config;
 mod claude_mcp;
 #[cfg(feature = "desktop")]
 mod claude_plugin;
+mod codex_catalog;
 mod codex_config;
 #[cfg(feature = "desktop")]
 mod commands;
@@ -870,6 +871,7 @@ pub fn run() {
             commands::get_claude_desktop_status,
             commands::import_claude_desktop_providers_from_claude,
             commands::fetch_models_for_config,
+            commands::get_saved_codex_catalog,
             commands::get_codex_oauth_models,
             commands::get_github_copilot_models,
             commands::stream_check_provider,

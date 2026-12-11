@@ -15,7 +15,11 @@ pub async fn fetch_models_for_config(
     npm: Option<String>,
     is_full_url: Option<bool>,
     models_url: Option<String>,
+    codex: Option<bool>,
 ) -> Result<Vec<FetchedModel>, String> {
+    if codex.unwrap_or(false) {
+        return model_fetch::fetch_codex_models(&base_url, &api_key, models_url.as_deref()).await;
+    }
     model_fetch::fetch_models(
         &base_url,
         &api_key,
@@ -24,6 +28,14 @@ pub async fn fetch_models_for_config(
         models_url.as_deref(),
     )
     .await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn get_saved_codex_catalog(
+    state: tauri::State<'_, crate::store::AppState>,
+    provider_id: String,
+) -> Result<Vec<FetchedModel>, String> {
+    model_fetch::read_saved_codex_catalog(state.inner(), &provider_id).map_err(String::from)
 }
 
 #[tauri::command(rename_all = "camelCase")]
