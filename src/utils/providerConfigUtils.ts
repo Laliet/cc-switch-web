@@ -2,6 +2,7 @@
 
 import type { TemplateValueConfig } from "../config/claudeProviderPresets";
 import { normalizeQuotes } from "@/utils/textNormalization";
+import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 
 /**
  * Keys that can be abused for prototype pollution when performing recursive
@@ -478,70 +479,131 @@ export const hasTomlCommonConfigSnippet = (
   );
 };
 
-// ========== Codex base_url utils ==========
+// ========== Codex provider connection fields ==========
 
-// 从 Codex 的 TOML 配置文本中提取 base_url（支持单/双引号）
+function activeCodexProvider(root: Record<string, unknown>) {
+  const selected = root.model_provider;
+  const providers = root.model_providers;
+  if (
+    typeof selected !== "string" ||
+    !isPlainObject(providers) ||
+    !Object.prototype.hasOwnProperty.call(providers, selected)
+  )
+    return undefined;
+  const provider = providers[selected];
+  return isPlainObject(provider) ? provider : undefined;
+}
+
+function canonicalToml(value: unknown) {
+  return JSON.stringify(value, (_key, entry) =>
+    entry && typeof entry === "object" && !Array.isArray(entry)
+      ? Object.fromEntries(
+          Object.keys(entry)
+            .sort()
+            .map((key) => [key, entry[key]]),
+        )
+      : entry,
+  );
+}
+
 export const extractCodexBaseUrl = (
   configText: string | undefined | null,
 ): string | undefined => {
   try {
-    const raw = typeof configText === "string" ? configText : "";
-    // 归一化中文/全角引号，避免正则提取失败
-    const text = normalizeQuotes(raw);
-    if (!text) return undefined;
-    const m = text.match(/base_url\s*=\s*(['"])([^'\"]+)\1/);
-    return m && m[2] ? m[2] : undefined;
+    const root = parseToml(normalizeQuotes(configText ?? ""));
+    const url =
+      activeCodexProvider(root)?.base_url ??
+      root.openai_base_url ??
+      root.base_url;
+    return typeof url === "string" ? url : undefined;
   } catch {
     return undefined;
   }
 };
 
-// 从 Provider 对象中提取 Codex base_url（当 settingsConfig.config 为 TOML 字符串时）
+export const extractCodexBearerToken = (
+  configText: string,
+): string | undefined => {
+  try {
+    const token = activeCodexProvider(
+      parseToml(normalizeQuotes(configText)),
+    )?.experimental_bearer_token;
+    return typeof token === "string" ? token : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 export const getCodexBaseUrl = (
   provider: { settingsConfig?: Record<string, any> } | undefined | null,
 ): string | undefined => {
-  try {
-    const text =
-      typeof provider?.settingsConfig?.config === "string"
-        ? (provider as any).settingsConfig.config
-        : "";
-    return extractCodexBaseUrl(text);
-  } catch {
-    return undefined;
-  }
+  const text = provider?.settingsConfig?.config;
+  return extractCodexBaseUrl(typeof text === "string" ? text : undefined);
 };
 
-// 在 Codex 的 TOML 配置文本中写入或更新 base_url 字段
-export const setCodexBaseUrl = (
+function patchCodexConnection(
   configText: string,
-  baseUrl: string,
-): string => {
-  const trimmed = baseUrl.trim();
-  if (!trimmed) {
-    const normalizedText = normalizeQuotes(configText);
-    const stripped = normalizedText.replace(
-      /^base_url\s*=\s*.*(?:\r?\n)?/gm,
-      "",
-    );
-    return stripped;
+  field: "base_url" | "experimental_bearer_token",
+  value: string,
+): string {
+  try {
+    const text = normalizeQuotes(configText);
+    const expected = parseToml(text);
+    const provider = activeCodexProvider(expected);
+    const target = provider ?? expected;
+    const key =
+      field === "base_url" && !provider && "openai_base_url" in target
+        ? "openai_base_url"
+        : field;
+    const keepField = value !== "" || field === "experimental_bearer_token";
+    if (keepField) target[key] = value;
+    else delete target[key];
+
+    const candidates = [];
+    for (const match of text.matchAll(
+      /^([ \t]*)(base_url|openai_base_url|experimental_bearer_token)([ \t]*=[ \t]*)(?:"(?:\\.|[^"\\])*"|'[^']*')([ \t]*(?:#[^\r\n]*)?)(\r?\n|$)/gm,
+    )) {
+      if (match[2] !== key) continue;
+      const replacement = keepField
+        ? `${match[1]}${key}${match[3]}${JSON.stringify(value)}${match[4]}${match[5]}`
+        : "";
+      candidates.push(
+        text.slice(0, match.index) +
+          replacement +
+          text.slice(match.index + match[0].length),
+      );
+    }
+    if (value && !provider) {
+      const prefix = text && !text.endsWith("\n") ? text + "\n" : text;
+      candidates.push(prefix + key + " = " + JSON.stringify(value) + "\n");
+    }
+    candidates.push(text);
+    for (const candidate of candidates) {
+      try {
+        if (canonicalToml(parseToml(candidate)) === canonicalToml(expected))
+          return candidate;
+      } catch {
+        // Try another matching field.
+      }
+    }
+    return stringifyToml(expected);
+  } catch {
+    return configText;
   }
-  // 归一化原文本中的引号（既能匹配，也能输出稳定格式）
-  const normalizedText = normalizeQuotes(configText);
+}
 
-  const normalizedUrl = trimmed.replace(/\s+/g, "").replace(/\/+$/, "");
-  const replacementLine = `base_url = "${normalizedUrl}"`;
-  const pattern = /base_url\s*=\s*(["'])([^"']+)\1/;
+export const setCodexBaseUrl = (configText: string, baseUrl: string): string =>
+  patchCodexConnection(
+    configText,
+    "base_url",
+    baseUrl.trim().replace(/\s+/g, "").replace(/\/+$/, ""),
+  );
 
-  if (pattern.test(normalizedText)) {
-    return normalizedText.replace(pattern, replacementLine);
-  }
-
-  const prefix =
-    normalizedText && !normalizedText.endsWith("\n")
-      ? `${normalizedText}\n`
-      : normalizedText;
-  return `${prefix}${replacementLine}\n`;
-};
+export const setCodexBearerToken = (
+  configText: string,
+  token: string,
+): string =>
+  patchCodexConnection(configText, "experimental_bearer_token", token);
 
 // ========== Codex model name utils ==========
 
@@ -550,60 +612,53 @@ export const extractCodexModelName = (
   configText: string | undefined | null,
 ): string | undefined => {
   try {
-    const raw = typeof configText === "string" ? configText : "";
-    // 归一化中文/全角引号，避免正则提取失败
-    const text = normalizeQuotes(raw);
-    if (!text) return undefined;
-
-    // 匹配 model = "xxx" 或 model = 'xxx'
-    const m = text.match(/^model\s*=\s*(['"])([^'"]+)\1/m);
-    return m && m[2] ? m[2] : undefined;
+    const model = parseToml(normalizeQuotes(configText ?? "")).model;
+    return typeof model === "string" ? model : undefined;
   } catch {
     return undefined;
   }
 };
 
-// 在 Codex 的 TOML 配置文本中写入或更新 model 字段
+// Check parsed values before accepting a text edit: a model-looking line inside
+// developer_instructions or a nested table must never be edited as a root key.
 export const setCodexModelName = (
   configText: string,
   modelName: string,
 ): string => {
-  const trimmed = modelName.trim();
-  if (!trimmed) {
-    const normalizedText = normalizeQuotes(configText);
-    const stripped = normalizedText.replace(/^model\s*=\s*.*(?:\r?\n)?/gm, "");
-    return stripped;
-  }
-
-  // 归一化原文本中的引号（既能匹配，也能输出稳定格式）
-  const normalizedText = normalizeQuotes(configText);
-
-  const replacementLine = `model = "${trimmed}"`;
-  const pattern = /^model\s*=\s*["']([^"']+)["']/m;
-
-  if (pattern.test(normalizedText)) {
-    return normalizedText.replace(pattern, replacementLine);
-  }
-
-  // 如果不存在 model 字段，尝试在 model_provider 之后插入
-  // 如果 model_provider 也不存在，则插入到开头
-  const providerPattern = /^model_provider\s*=\s*["'][^"']+["']/m;
-  const match = normalizedText.match(providerPattern);
-
-  if (match && match.index !== undefined) {
-    // 在 model_provider 行之后插入
-    const endOfLine = normalizedText.indexOf("\n", match.index);
-    if (endOfLine !== -1) {
-      return (
-        normalizedText.slice(0, endOfLine + 1) +
-        replacementLine +
-        "\n" +
-        normalizedText.slice(endOfLine + 1)
-      );
+  try {
+    const text = normalizeQuotes(configText);
+    const expected = parseToml(text);
+    const model = modelName.trim();
+    if (model) expected.model = model;
+    else delete expected.model;
+    const replacement = model ? `model = ${JSON.stringify(model)}\n` : "";
+    const candidates = [
+      ...text.matchAll(/^(?:model|"model"|'model')\s*=[^\r\n]*(?:\r?\n|$)/gm),
+    ].map(
+      (match) =>
+        text.slice(0, match.index) +
+        replacement +
+        text.slice(match.index! + match[0].length),
+    );
+    if (model) {
+      for (const match of text.matchAll(
+        /^model_provider\s*=[^\r\n]*(?:\r?\n|$)/gm,
+      )) {
+        const at = match.index! + match[0].length;
+        candidates.push(text.slice(0, at) + replacement + text.slice(at));
+      }
+      candidates.push(replacement + text);
+    } else candidates.push(text);
+    for (const candidate of candidates) {
+      try {
+        if (canonicalToml(parseToml(candidate)) === canonicalToml(expected))
+          return candidate;
+      } catch {
+        /* next candidate */
+      }
     }
+    return stringifyToml(expected);
+  } catch {
+    return configText;
   }
-
-  // 在文件开头插入
-  const lines = normalizedText.split("\n");
-  return `${replacementLine}\n${lines.join("\n")}`;
 };

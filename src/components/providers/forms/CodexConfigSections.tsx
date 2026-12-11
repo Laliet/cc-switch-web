@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Wand2 } from "lucide-react";
 import { toast } from "sonner";
 import { formatJSON } from "@/utils/formatters";
+import { CodexTomlEditor } from "./CodexTomlEditor";
 
 interface CodexAuthSectionProps {
   value: string;
@@ -120,12 +121,12 @@ export const CodexConfigSection: React.FC<CodexConfigSectionProps> = ({
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
-        <label
-          htmlFor="codexConfig"
+        <span
+          id="codexConfigLabel"
           className="block text-sm font-medium text-gray-900 dark:text-gray-100"
         >
           {t("codexConfig.configToml")}
-        </label>
+        </span>
 
         <label className="inline-flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400 cursor-pointer">
           <input
@@ -154,23 +155,7 @@ export const CodexConfigSection: React.FC<CodexConfigSectionProps> = ({
         </p>
       )}
 
-      <textarea
-        id="codexConfig"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder=""
-        rows={8}
-        className="w-full px-3 py-2 border border-border-default  dark:bg-gray-800 dark:text-gray-100 rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500/20 dark:focus:ring-blue-400/20  transition-colors resize-y min-h-[10rem]"
-        autoComplete="off"
-        autoCorrect="off"
-        autoCapitalize="none"
-        spellCheck={false}
-        lang="en"
-        inputMode="text"
-        data-gramm="false"
-        data-gramm_editor="false"
-        data-enable-grammarly="false"
-      />
+      <CodexTomlEditor value={value} onChange={onChange} />
 
       {configError && (
         <p className="text-xs text-red-500 dark:text-red-400">{configError}</p>

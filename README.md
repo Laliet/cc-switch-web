@@ -281,6 +281,15 @@ NO_CHECKSUM=1 curl -fsSL https://...install.sh | bash
 - The active provider will be written to your CLI's config file immediately
 - Use system tray menu for quick switching without opening the app
 
+#### Managing a Codex model list
+
+1. Edit a Codex provider and enter its API endpoint and API key.
+2. In **Model list**, click **Select models** to choose from the provider's catalog, or **Add manually** to enter a model ID. The display name is what you see in the Codex menu. The model ID is what Codex sends to the provider.
+3. Reorder the list and choose a **Default model**. Leave the default blank to use the first entry. You can also configure the context window and reasoning levels for each model.
+4. Save the provider. If it is inactive, enable it to apply its model list. Restart Codex and open `/model` to see the list.
+
+The Codex editor opens on a separate page. The `config.toml` editor includes syntax highlighting and line numbers.
+
 ### 3. Managing MCP Servers
 
 1. Go to **MCP** tab

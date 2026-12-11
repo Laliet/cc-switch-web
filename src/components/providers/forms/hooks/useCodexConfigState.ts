@@ -1,6 +1,8 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import {
   extractCodexBaseUrl,
+  extractCodexBearerToken,
+  setCodexBearerToken,
   setCodexBaseUrl as setCodexBaseUrlInConfig,
   extractCodexModelName,
   setCodexModelName as setCodexModelNameInConfig,
@@ -18,8 +20,16 @@ interface UseCodexConfigStateProps {
  * Codex 配置包含两部分：auth.json (JSON) 和 config.toml (TOML 字符串)
  */
 export function useCodexConfigState({ initialData }: UseCodexConfigStateProps) {
-  const [codexAuth, setCodexAuthState] = useState("");
-  const [codexConfig, setCodexConfigState] = useState("");
+  const [codexAuth, setCodexAuthState] = useState(() =>
+    initialData?.settingsConfig
+      ? JSON.stringify(initialData.settingsConfig.auth ?? {}, null, 2)
+      : "",
+  );
+  const [codexConfig, setCodexConfigState] = useState(() =>
+    typeof initialData?.settingsConfig?.config === "string"
+      ? initialData.settingsConfig.config
+      : "",
+  );
   const [codexApiKey, setCodexApiKey] = useState("");
   const [codexBaseUrl, setCodexBaseUrl] = useState("");
   const [codexModelName, setCodexModelName] = useState("");
@@ -102,11 +112,12 @@ export function useCodexConfigState({ initialData }: UseCodexConfigStateProps) {
 
   // 从 codexAuth 中提取并同步 API Key
   useEffect(() => {
-    const extractedKey = getCodexAuthApiKey(codexAuth);
+    const extractedKey =
+      extractCodexBearerToken(codexConfig) ?? getCodexAuthApiKey(codexAuth);
     if (extractedKey !== codexApiKey) {
       setCodexApiKey(extractedKey);
     }
-  }, [codexAuth, codexApiKey]);
+  }, [codexAuth, codexConfig, codexApiKey, getCodexAuthApiKey]);
 
   // 验证 Codex Auth JSON
   const validateCodexAuth = useCallback((value: string): string => {
@@ -143,20 +154,29 @@ export function useCodexConfigState({ initialData }: UseCodexConfigStateProps) {
     [],
   );
 
-  // 处理 Codex API Key 输入并写回 auth.json
+  // Update the credential where this provider stores it.
   const handleCodexApiKeyChange = useCallback(
     (key: string) => {
       const trimmed = key.trim();
       setCodexApiKey(trimmed);
+      const usesBearer = extractCodexBearerToken(codexConfig) !== undefined;
+      if (usesBearer) {
+        setCodexConfig((current) => setCodexBearerToken(current, trimmed));
+      }
       try {
         const auth = JSON.parse(codexAuth || "{}");
-        auth.OPENAI_API_KEY = trimmed;
-        setCodexAuth(JSON.stringify(auth, null, 2));
+        if (
+          !usesBearer ||
+          Object.prototype.hasOwnProperty.call(auth, "OPENAI_API_KEY")
+        ) {
+          auth.OPENAI_API_KEY = trimmed;
+          setCodexAuth(JSON.stringify(auth, null, 2));
+        }
       } catch {
         // ignore
       }
     },
-    [codexAuth, setCodexAuth],
+    [codexAuth, codexConfig, setCodexAuth, setCodexConfig],
   );
 
   // 处理 Codex Base URL 变化

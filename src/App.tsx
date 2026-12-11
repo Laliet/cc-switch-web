@@ -416,10 +416,14 @@ function AppContent() {
   };
 
   // 编辑供应商
-  const handleEditProvider = async (provider: Provider) => {
+  const handleEditProvider = async (
+    provider: Provider,
+    onSaved = () => setEditingProvider(null),
+  ) => {
     try {
       await updateProvider(provider);
-      setEditingProvider(null);
+      onSaved();
+      return true;
     } catch (error) {
       console.error("[App] Failed to update provider", error);
       const detail = extractErrorMessage(error) || t("common.unknown");
@@ -429,6 +433,7 @@ function AppContent() {
           error: detail,
         }),
       );
+      return false;
     }
   };
 
@@ -635,6 +640,25 @@ function AppContent() {
       }
     }
   };
+
+  if (activeApp === "codex" && editingProvider) {
+    return (
+      <Suspense fallback={null}>
+        <EditProviderDialog
+          key={editingProvider.id}
+          open
+          page
+          active={editingProvider.id === currentProviderId}
+          provider={editingProvider}
+          onOpenChange={(open) => {
+            if (!open) setEditingProvider(null);
+          }}
+          onSubmit={handleEditProvider}
+          appId={activeApp}
+        />
+      </Suspense>
+    );
+  }
 
   return (
     <div className="flex h-screen flex-col bg-gray-50 dark:bg-gray-950">

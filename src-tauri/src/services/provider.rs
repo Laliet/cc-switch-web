@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::app_config::{AppType, MultiAppConfig};
-use crate::codex_config::{get_codex_auth_path, get_codex_config_path, write_codex_live_atomic};
+use crate::codex_config::{get_codex_auth_path, get_codex_config_path};
 use crate::config::{
     delete_file, get_claude_settings_path, get_provider_config_path, read_json_file,
     write_json_file, write_text_file,
@@ -70,6 +70,7 @@ enum LiveSnapshot {
     Codex {
         auth: Option<Value>,
         config: Option<String>,
+        catalog: Option<Vec<u8>>,
     },
     Gemini {
         env: Option<HashMap<String, String>>, // 新增
@@ -110,7 +111,11 @@ impl LiveSnapshot {
                     delete_file(&path)?;
                 }
             }
-            LiveSnapshot::Codex { auth, config } => {
+            LiveSnapshot::Codex {
+                auth,
+                config,
+                catalog,
+            } => {
                 let auth_path = get_codex_auth_path()?;
                 let config_path = get_codex_config_path()?;
                 if let Some(value) = auth {
@@ -124,6 +129,7 @@ impl LiveSnapshot {
                 } else if config_path.exists() {
                     delete_file(&config_path)?;
                 }
+                crate::codex_catalog::restore(&crate::codex_catalog::path()?, catalog)?;
             }
             LiveSnapshot::Gemini { env, .. } => {
                 // 新增
@@ -742,6 +748,8 @@ impl ProviderService {
             if action.set_additive_default && matches!(action.app_type, AppType::OpenClaw) {
                 Self::set_openclaw_default(&action.provider)?;
             }
+        } else if matches!(action.app_type, AppType::Codex) {
+            crate::codex_catalog::publish_during_takeover(&action.provider.settings_config)?;
         }
         if action.sync_mcp {
             // 使用 v3.7.0 统一的 MCP 同步机制，支持所有应用
@@ -970,7 +978,11 @@ impl ProviderService {
                 } else {
                     None
                 };
-                Ok(LiveSnapshot::Codex { auth, config })
+                Ok(LiveSnapshot::Codex {
+                    auth,
+                    config,
+                    catalog: crate::codex_catalog::snapshot()?,
+                })
             }
             AppType::Gemini => {
                 // 新增
@@ -1508,7 +1520,7 @@ impl ProviderService {
                 }
                 let auth: Value = read_json_file(&auth_path)?;
                 let config_str = crate::codex_config::read_and_validate_codex_config_text()?;
-                json!({ "auth": auth, "config": config_str })
+                crate::codex_catalog::live_settings(auth, config_str)?
             }
             AppType::Claude => {
                 let settings_path = get_claude_settings_path()?;
@@ -1827,7 +1839,7 @@ impl ProviderService {
                 }
                 let auth: Value = read_json_file(&auth_path)?;
                 let cfg_text = crate::codex_config::read_and_validate_codex_config_text()?;
-                Ok(json!({ "auth": auth, "config": cfg_text }))
+                crate::codex_catalog::live_settings(auth, cfg_text)
             }
             AppType::Claude => {
                 let path = get_claude_settings_path()?;
@@ -2395,7 +2407,11 @@ impl ProviderService {
 
         if let Some(manager) = config.get_manager_mut(&AppType::Codex) {
             if let Some(current) = manager.providers.get_mut(&current_id) {
-                current.settings_config = live;
+                // Preserve the model list and other provider metadata when capturing live settings.
+                match (current.settings_config.as_object_mut(), live) {
+                    (Some(saved), Value::Object(live)) => saved.extend(live),
+                    (_, live) => current.settings_config = live,
+                }
             }
         }
 
@@ -2423,9 +2439,7 @@ impl ProviderService {
                 provider.id
             )));
         }
-        let cfg_text = settings.get("config").and_then(Value::as_str);
-
-        write_codex_live_atomic(auth, cfg_text)?;
+        crate::codex_catalog::write_provider(&provider.settings_config)?;
         Ok(())
     }
 
@@ -3044,6 +3058,7 @@ impl ProviderService {
                 }
             }
             AppType::Codex => {
+                crate::codex_catalog::validate(&provider.settings_config)?;
                 let settings = provider.settings_config.as_object().ok_or_else(|| {
                     AppError::localized(
                         "provider.codex.settings.not_object",

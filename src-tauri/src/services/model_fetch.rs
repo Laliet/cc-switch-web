@@ -26,6 +26,19 @@ use std::sync::Arc;
 pub struct FetchedModel {
     pub id: String,
     pub owned_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex: Option<CodexModelDetails>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexModelDetails {
+    pub display_name: Option<String>,
+    pub context_window: Option<u64>,
+    pub reasoning_levels: Vec<String>,
+    pub default_reasoning_level: Option<String>,
+    pub fast: bool,
+    pub lite: bool,
 }
 
 const FETCH_TIMEOUT_SECS: u64 = 15;
@@ -57,6 +70,33 @@ pub async fn fetch_models(
     is_full_url: bool,
     models_url_override: Option<&str>,
 ) -> Result<Vec<FetchedModel>, String> {
+    fetch_models_with_catalog(
+        base_url,
+        api_key,
+        npm,
+        is_full_url,
+        models_url_override,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn fetch_codex_models(
+    base_url: &str,
+    api_key: &str,
+    models_url_override: Option<&str>,
+) -> Result<Vec<FetchedModel>, String> {
+    fetch_models_with_catalog(base_url, api_key, None, false, models_url_override, true).await
+}
+
+async fn fetch_models_with_catalog(
+    base_url: &str,
+    api_key: &str,
+    npm: Option<&str>,
+    is_full_url: bool,
+    models_url_override: Option<&str>,
+    codex: bool,
+) -> Result<Vec<FetchedModel>, String> {
     if api_key.is_empty() {
         return Err("API Key is required to fetch models".to_string());
     }
@@ -81,6 +121,17 @@ pub async fn fetch_models(
                 .get(url)
                 .header("Authorization", format!("Bearer {api_key}")),
         };
+        let request = if codex && models_url_override.is_some() {
+            let mut url = reqwest::Url::parse(url)
+                .map_err(|_| "Invalid Codex model catalog URL".to_string())?;
+            if url.query_pairs().all(|(key, _)| key != "client_version") {
+                url.query_pairs_mut()
+                    .append_pair("client_version", crate::codex_catalog::CLIENT_VERSION);
+            }
+            client.get(url).bearer_auth(api_key)
+        } else {
+            request
+        };
         let response = match request
             .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
             .send()
@@ -88,7 +139,11 @@ pub async fn fetch_models(
         {
             Ok(r) => r,
             Err(e) => {
-                last_err = Some(format!("Request failed: {e}"));
+                last_err = Some(if e.is_timeout() {
+                    "Model fetch timed out".to_string()
+                } else {
+                    format!("Request failed: {e}")
+                });
                 continue;
             }
         };
@@ -101,6 +156,11 @@ pub async fn fetch_models(
                 .await
                 .map_err(|e| format!("Failed to parse response: {e}"))?;
 
+            if codex {
+                if let Some(models) = extract_codex_catalog(&raw) {
+                    return Ok(models);
+                }
+            }
             let mut models = extract_models(&raw, npm);
 
             models.sort_by(|a, b| a.id.cmp(&b.id));
@@ -354,6 +414,106 @@ fn strip_compat_suffix(base_url: &str) -> Option<&str> {
     None
 }
 
+pub fn read_saved_codex_catalog(
+    state: &AppState,
+    provider_id: &str,
+) -> Result<Vec<FetchedModel>, AppError> {
+    use std::io::Read;
+
+    let directory = crate::codex_config::get_codex_config_dir()?;
+    let providers =
+        crate::services::ProviderService::list(state, crate::app_config::AppType::Codex)?;
+    let pointer = providers
+        .get(provider_id)
+        .and_then(|provider| provider.settings_config["config"].as_str())
+        .and_then(|config| config.parse::<toml_edit::DocumentMut>().ok())
+        .and_then(|config| {
+            config
+                .get("model_catalog_json")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .filter(|path| !path.trim().is_empty())
+        .ok_or_else(|| AppError::Config("No saved Codex catalog reference".into()))?;
+    let path = directory.join(pointer);
+    if !path.is_file() {
+        return Err(AppError::Config(
+            "Saved Codex catalog file is unavailable".into(),
+        ));
+    }
+    let file = std::fs::File::open(&path).map_err(|error| AppError::io(&path, error))?;
+    let mut bytes = Vec::new();
+    file.take(8 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|error| AppError::io(&path, error))?;
+    serde_json::from_slice(&bytes)
+        .ok()
+        .as_ref()
+        .and_then(extract_codex_catalog)
+        .ok_or_else(|| AppError::Config("Failed to parse saved Codex model catalog".into()))
+}
+
+fn extract_codex_catalog(raw: &serde_json::Value) -> Option<Vec<FetchedModel>> {
+    let mut models: Vec<_> = raw
+        .get("models")?
+        .as_array()?
+        .iter()
+        .filter(|item| {
+            item["visibility"].as_str() == Some("list")
+                && item["supported_in_api"].as_bool().unwrap_or(true)
+        })
+        .filter_map(|item| {
+            let id = item["slug"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let reasoning_levels = item["supported_reasoning_levels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|level| level["effort"].as_str())
+                .filter(|level| crate::codex_catalog::EFFORTS.contains(level))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let default_reasoning_level = item["default_reasoning_level"]
+                .as_str()
+                .filter(|level| reasoning_levels.iter().any(|value| value == level))
+                .map(str::to_owned);
+            let fast = item["service_tiers"].as_array().is_some_and(|tiers| {
+                tiers
+                    .iter()
+                    .any(|tier| tier["id"].as_str() == Some("priority"))
+            }) || item["additional_speed_tiers"]
+                .as_array()
+                .is_some_and(|tiers| tiers.iter().any(|tier| tier.as_str() == Some("fast")));
+            Some((
+                item["priority"].as_i64().unwrap_or(i64::MAX),
+                FetchedModel {
+                    id: id.to_owned(),
+                    owned_by: None,
+                    codex: Some(CodexModelDetails {
+                        display_name: item["display_name"].as_str().map(str::to_owned),
+                        context_window: item["context_window"].as_u64().filter(|size| *size > 0),
+                        reasoning_levels,
+                        default_reasoning_level,
+                        fast,
+                        lite: item["use_responses_lite"].as_bool().unwrap_or(false),
+                    }),
+                },
+            ))
+        })
+        .collect();
+    models.sort_by_key(|(priority, _)| *priority);
+    let mut seen = std::collections::HashSet::new();
+    Some(
+        models
+            .into_iter()
+            .map(|(_, model)| model)
+            .filter(|model| seen.insert(model.id.clone()))
+            .collect(),
+    )
+}
+
 fn extract_models(raw: &serde_json::Value, npm: &str) -> Vec<FetchedModel> {
     let mut models = Vec::new();
     if let Some(items) = raw.get("data").and_then(|v| v.as_array()) {
@@ -396,7 +556,11 @@ fn extract_model_entry(item: &serde_json::Value, primary_key: &str) -> Option<Fe
         .or_else(|| item.get("ownedBy"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    Some(FetchedModel { id, owned_by })
+    Some(FetchedModel {
+        id,
+        owned_by,
+        codex: None,
+    })
 }
 
 fn extract_copilot_models(raw: &serde_json::Value) -> Vec<FetchedModel> {
@@ -426,6 +590,7 @@ fn extract_copilot_models(raw: &serde_json::Value) -> Vec<FetchedModel> {
             Some(FetchedModel {
                 id: id.to_string(),
                 owned_by,
+                codex: None,
             })
         })
         .collect()
@@ -452,6 +617,7 @@ fn collect_model_ids(value: &serde_json::Value, models: &mut Vec<FetchedModel>) 
                     if looks_like_model_id(id) {
                         models.push(FetchedModel {
                             id: normalize_model_id(id),
+                            codex: None,
                             owned_by: map
                                 .get("owned_by")
                                 .or_else(|| map.get("ownedBy"))

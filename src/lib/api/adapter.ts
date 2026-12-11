@@ -1009,12 +1009,25 @@ export function commandToEndpoint(
         method: "POST",
         url: `${apiBase}/providers/omo-slim/disable-current`,
       };
+    case "codex_catalog_cache":
+      return {
+        method: "POST",
+        url: `${apiBase}/model-fetch/codex-cache`,
+        body: args,
+      };
     case "fetch_models_for_config":
       return {
         method: "POST",
         url: `${apiBase}/model-fetch`,
         body: args,
       };
+    case "get_saved_codex_catalog": {
+      const providerId = requireArg(args, "providerId", cmd);
+      return {
+        method: "GET",
+        url: `${apiBase}/model-fetch/codex-catalog/${encode(providerId)}`,
+      };
+    }
     case "stream_check_provider": {
       const appType = requireArg(args, "appType", cmd);
       const providerId = requireArg(args, "providerId", cmd);
